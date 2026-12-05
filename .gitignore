@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/target/
+
+# Node / UI
+node_modules/
+ui/dist/
+
+# 本地数据与凭据（绝不能提交）
+accounts/
+*.zbak
+*.log
+.last/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+
+# Tauri 生成的 ACL schema
+src-tauri/gen/schemas/
+
+# 本地 agent 工作数据（不进仓库）
+.workbuddy/
+
+# 运行时产物
+*.tmp
+zcode-switch-diagnostics.json

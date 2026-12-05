@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "zcode-switch",
+  "version": "0.1.0",
+  "identifier": "app.zcode-switch.desktop",
+  "build": {
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "zcode-switch",
+        "url": "http://tauri.localhost/",
+        "width": 1120,
+        "height": 720,
+        "minWidth": 920,
+        "minHeight": 600,
+        "decorations": false,
+        "center": true,
+        "theme": "Dark"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.png", "icons/icon.ico"]
+  }
+}

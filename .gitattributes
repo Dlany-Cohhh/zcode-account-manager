@@ -1,0 +1,7 @@
+* text=auto
+
+*.png binary
+*.ico binary
+*.icns binary
+*.woff binary
+*.woff2 binary
