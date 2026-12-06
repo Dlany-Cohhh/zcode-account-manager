@@ -8,6 +8,20 @@ A Windows desktop app for managing multiple ZCode accounts — encrypted snapsho
 
 ---
 
+## 界面预览
+
+> 以下截图全部使用前端内置的演示数据（`ui/src/api.js` 的浏览器预览 mock），**不含任何真实账号、邮箱或凭据**。
+
+| 仪表盘 | 账号管理 |
+| --- | --- |
+| ![仪表盘](docs/screenshots/dashboard.png) | ![账号管理](docs/screenshots/accounts.png) |
+
+| 用量统计 | 设置 |
+| --- | --- |
+| ![用量统计](docs/screenshots/usage.png) | ![设置](docs/screenshots/settings.png) |
+
+---
+
 ## 它解决什么问题
 
 ZCode 把登录态加密存在 `%APPDATA%\...\credentials.json` 里。手工换号的真实流程是：备份文件 → 覆盖 → 杀掉所有 `ZCode.exe` → 重启 → 祈祷新登录态被接受。只要密文格式差一个字段，客户端就会判定「OAuth 会话损坏」并**清空全部会话键**，两个账号一起登出。
