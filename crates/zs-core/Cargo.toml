@@ -23,8 +23,6 @@ rand.workspace = true
 sysinfo.workspace = true
 tracing.workspace = true
 clap = { version = "4", features = ["derive"] }
-# 只读网关 zcode2api 的 SQLite（账号池元数据/余额/领卡记录）；bundled 免装系统 sqlite
-rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

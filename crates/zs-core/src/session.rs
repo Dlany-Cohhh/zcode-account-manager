@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::crypto::{envelope_of, parse_v2, CredentialDecryptor, Envelope};
@@ -20,6 +21,22 @@ pub const SESSION_REVISION_KEY: &str = "oauth:session_revision";
 
 /// ZCode 判 JWT 过期的宽限：`now + 30s >= exp` 即算过期
 const JWT_EXPIRY_GRACE_MS: i64 = 30_000;
+/// 距过期不足 24 小时视为「即将过期」，提前提醒用户续期
+pub const SOON_EXPIRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// 面向前端/CLI 的登录态健康摘要（本地只读解密 + JWT 过期解析，零网络流量）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHealth {
+    /// `valid` | `expiring` | `expired` | `invalid`
+    pub status: String,
+    /// 各令牌中最早的过期时间（毫秒）；无 `exp` 字段时为 None
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// 异常或过期原因（供界面展示）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
 
 /// zai 系：ZCode 对它的 user_info 另接受上游原始资料形状
 pub fn is_zai_provider(provider: &str) -> bool {
@@ -260,9 +277,84 @@ fn jwt_expires_at_ms(token: &str) -> Option<i64> {
     (exp.is_finite() && exp > 0.0).then_some((exp * 1000.0) as i64)
 }
 
+/// 评估一份登录态的健康状态（valid / expiring / expired / invalid）与最早令牌过期时间。
+pub fn inspect_session_health(
+    decryptor: &CredentialDecryptor,
+    credentials: &Value,
+    now_ms: i64,
+    soon_window_ms: i64,
+) -> SessionHealth {
+    let problems = check_session(decryptor, credentials, now_ms);
+    let expires_at = earliest_token_expiry_ms(decryptor, credentials);
+    if let Some(expired_ms) = problems.iter().find_map(|p| match p {
+        Problem::ExpiredToken { expires_at_ms, .. } => Some(*expires_at_ms),
+        _ => None,
+    }) {
+        let reason = problems
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("；");
+        return SessionHealth {
+            status: "expired".into(),
+            expires_at: Some(expires_at.unwrap_or(expired_ms)),
+            reason: Some(reason),
+        };
+    }
+    if !problems.is_empty() {
+        let reason = problems
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("；");
+        return SessionHealth {
+            status: "invalid".into(),
+            expires_at,
+            reason: Some(reason),
+        };
+    }
+    if let Some(exp) = expires_at {
+        if soon_window_ms > 0 && exp.saturating_sub(now_ms) <= soon_window_ms {
+            return SessionHealth {
+                status: "expiring".into(),
+                expires_at: Some(exp),
+                reason: None,
+            };
+        }
+    }
+    SessionHealth {
+        status: "valid".into(),
+        expires_at,
+        reason: None,
+    }
+}
+
+fn earliest_token_expiry_ms(decryptor: &CredentialDecryptor, credentials: &Value) -> Option<i64> {
+    let entries = credentials.as_object()?;
+    let provider = entries
+        .get(ACTIVE_PROVIDER_KEY)
+        .and_then(Value::as_str)
+        .and_then(|raw| decryptor.decrypt_opt(raw))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut keys = vec![JWT_KEY.to_string()];
+    if let Some(provider) = provider {
+        keys.push(format!("oauth:{provider}:access_token"));
+    }
+    keys.iter()
+        .filter_map(|key| entries.get(key)?.as_str())
+        .filter_map(|raw| decryptor.decrypt_opt(raw))
+        .filter_map(|token| jwt_expires_at_ms(token.trim()))
+        .min()
+}
+
 /// 把明文按「原值的写法」落回密文：原来是 enc:v2 就按同一个 source 重新封装，
 /// 原来是明文 / enc:v1 就保持明文（ZCode 的 legacy 解密器放行，读到后自动迁移）。
-fn reseal_like(decryptor: &CredentialDecryptor, original: &str, plain: &str) -> Result<String> {
+pub(crate) fn reseal_like(
+    decryptor: &CredentialDecryptor,
+    original: &str,
+    plain: &str,
+) -> Result<String> {
     match envelope_of(original) {
         Envelope::V2 | Envelope::V2WithoutFingerprint => {
             let source = parse_v2(original)
@@ -666,5 +758,36 @@ mod tests {
         };
         let text = problem.to_string();
         assert!(text.contains(JWT_KEY) && text.contains("过期"), "{text}");
+    }
+
+    #[test]
+    fn inspect_session_health_classifies_valid_expiring_expired_and_invalid() {
+        let decryptor = decryptor();
+        // 1) valid (far future)
+        let mut creds = session("zai");
+        creds[JWT_KEY] = Value::String(jwt(Some(7 * 24 * 3600 * 1000)));
+        let health = inspect_session_health(&decryptor, &creds, NOW, SOON_EXPIRY_WINDOW_MS);
+        assert_eq!(health.status, "valid");
+        assert!(health.expires_at.is_some());
+        assert!(health.reason.is_none());
+
+        // 2) expiring (within 24h)
+        creds[JWT_KEY] = Value::String(jwt(Some(2 * 3600 * 1000)));
+        let health = inspect_session_health(&decryptor, &creds, NOW, SOON_EXPIRY_WINDOW_MS);
+        assert_eq!(health.status, "expiring");
+        assert_eq!(health.expires_at, Some(NOW + 2 * 3600 * 1000));
+
+        // 3) expired
+        creds["oauth:zai:access_token"] = Value::String(jwt(Some(-60_000)));
+        let health = inspect_session_health(&decryptor, &creds, NOW, SOON_EXPIRY_WINDOW_MS);
+        assert_eq!(health.status, "expired");
+        assert_eq!(health.expires_at, Some(NOW - 60_000));
+        assert!(health.reason.as_deref().unwrap_or("").contains("过期"));
+
+        // 4) invalid (missing active provider)
+        let broken = serde_json::json!({ "other": "x" });
+        let health = inspect_session_health(&decryptor, &broken, NOW, SOON_EXPIRY_WINDOW_MS);
+        assert_eq!(health.status, "invalid");
+        assert!(health.reason.is_some());
     }
 }

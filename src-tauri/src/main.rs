@@ -150,9 +150,9 @@ fn tray_language(app: &tauri::AppHandle) -> String {
 fn tray_menu(app: &tauri::AppHandle, language: &str) -> tauri::Result<Menu<tauri::Wry>> {
     let zh = tray_is_zh(language);
     let (show, capture, refresh, launch, kill, quit) = if zh {
-        ("显示主窗口", "保存当前账号", "刷新额度", "启动 ZCode", "强制关闭 ZCode", "退出 zcode-switch")
+        ("显示主窗口", "保存当前账号", "刷新额度", "启动 ZCode", "强制关闭 ZCode", "退出 ZDeck")
     } else {
-        ("Show window", "Save current account", "Refresh quota", "Launch ZCode", "Force quit ZCode", "Quit zcode-switch")
+        ("Show window", "Save current account", "Refresh quota", "Launch ZCode", "Force quit ZCode", "Quit ZDeck")
     };
     let menu = Menu::new(app)?;
     if let Some(tip) = activity_tip_guard().clone().filter(|tip| !tip.trim().is_empty()) {
@@ -187,9 +187,9 @@ fn rebuild_tray(app: &tauri::AppHandle) {
         }
         let tip = activity_tip_guard().clone().filter(|tip| !tip.trim().is_empty());
         let tooltip = match tip {
-            Some(tip) if tray_is_zh(&language) => format!("【新活动】{tip} · zcode-switch"),
-            Some(tip) => format!("【New activity】{tip} · zcode-switch"),
-            None => "zcode-switch".to_string(),
+            Some(tip) if tray_is_zh(&language) => format!("【新活动】{tip} · ZDeck"),
+            Some(tip) => format!("【New activity】{tip} · ZDeck"),
+            None => "ZDeck".to_string(),
         };
         if let Err(e) = tray.set_tooltip(Some(&tooltip)) {
             tracing::warn!("托盘提示更新失败: {e}");
@@ -318,7 +318,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let menu = tray_menu(&handle, &language)?;
 
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("zcode-switch")
+        .tooltip("ZDeck")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -403,6 +403,12 @@ fn main() {
                     let _ = win.navigate(url);
                 }
 
+                // 启动时恢复已保存的窗口透明度
+                let init_transparency = app.state::<state::AppState>().settings().transparency;
+                if init_transparency > 0.0 {
+                    commands::apply_window_transparency(&win, init_transparency);
+                }
+
                 // 关闭按钮语义：「收进托盘」还是「真退出」，每次点都重新读设置，改设置即时生效。
                 let handle = app.handle().clone();
                 let window = win.clone();
@@ -432,6 +438,7 @@ fn main() {
             commands::account_remove,
             commands::account_switch,
             commands::account_rollback,
+            commands::account_check_sessions,
             commands::login_state_fingerprint,
             commands::quota_refresh,
             commands::quota_overview,
@@ -443,6 +450,7 @@ fn main() {
             commands::autostart_set,
             commands::claim_preview,
             commands::claim_refresh,
+            commands::claim_refresh_all,
             commands::claim_current,
             commands::claim_start,
             commands::claim_captcha_config,
@@ -452,22 +460,6 @@ fn main() {
             commands::activity_list,
             commands::diag_version_check,
             commands::diag_export,
-            commands::gateway_status,
-            commands::gateway_start,
-            commands::gateway_restart,
-            commands::gateway_stop,
-            commands::gateway_log_tail,
-            commands::gateway_login,
-            commands::gateway_models,
-            commands::gateway_accounts,
-            commands::gateway_import_local,
-            commands::gateway_keys,
-            commands::gateway_key_create,
-            commands::gateway_key_delete,
-            commands::gateway_usage,
-            commands::gateway_import_accounts,
-            commands::gateway_oauth_login,
-            commands::gateway_db_snapshot,
             commands::backup_pick_path,
             commands::backup_export,
             commands::buddy_import,
@@ -478,6 +470,7 @@ fn main() {
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_close,
+            commands::window_set_transparency,
             commands::open_data_dir,
             commands::open_external,
         ])

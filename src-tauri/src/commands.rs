@@ -1,15 +1,12 @@
 //! Tauri 命令层：校验参数 → 调 zs-core → 结构化结果/事件。
 //! 本层不放业务逻辑；错误统一转成中文消息字符串（前端 toast 直接展示）。
 
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 use zs_core::backup;
-use zs_core::gateway::{GatewayClient, GatewayStatus, GatewaySupervisor};
 use zs_core::predict::predict_days;
 use zs_core::settings::Settings;
 use zs_core::store::{local_date_key, now_ms};
@@ -38,8 +35,6 @@ pub fn app_info(state: State<'_, AppState>) -> Value {
         "credentialsFile": state.paths.credentials_file.display().to_string(),
         "zcodeExe": zs_core::paths::resolve_zcode_exe(&state.paths).map(|p| p.display().to_string()),
         "zcodeRunning": zs_core::switcher::default_backend().is_zcode_running(),
-        "gatewayRoot": GatewaySupervisor::discover(state.settings().gateway.root_dir.as_deref())
-            .map(|s| s.root_dir().display().to_string()),
     })
 }
 
@@ -125,8 +120,6 @@ pub async fn account_switch(
         state.switcher.apply_device_mid(target.device_mid.as_deref());
         state.store.touch(&id).map_err(err)?;
         let _ = app.emit("account:switched", json!({ "id": id, "name": account.name }));
-        // 已是当前账号也要对齐网关池：应用重启或首次使用后网关可能还没这个账号
-        spawn_gateway_sync(&app);
         return Ok(json!({
             "switched": false,
             "alreadyActive": true,
@@ -177,15 +170,35 @@ pub async fn account_switch(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if restarted {
-        let mut lost = false;
+        use zs_core::switcher::LiveSessionState;
+        let mut consecutive_lost = 0u8;
+        let mut last_state = LiveSessionState::Transient;
         for _ in 0..7 {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            if state.switcher.live_short_id().as_deref() != Some(account.id.as_str()) {
-                lost = true;
-                break;
+            let state_now = state.switcher.inspect_live_session();
+            match &state_now {
+                LiveSessionState::Active(short) if short == &account.id => {
+                    consecutive_lost = 0;
+                }
+                LiveSessionState::Transient => {
+                    // ZCode 正在刷新资料写回 credentials.json 时可能短暂读到半写/锁文件，绝不误判为清空
+                }
+                LiveSessionState::Cleared | LiveSessionState::Active(_) => {
+                    consecutive_lost += 1;
+                    last_state = state_now;
+                    if consecutive_lost >= 2 {
+                        break;
+                    }
+                }
             }
         }
-        if lost {
+        if consecutive_lost >= 2 {
+            tracing::warn!(
+                target: "zcode-switch",
+                target_id = %account.id,
+                observed = ?last_state,
+                "重启后连续两次观测到目标登录态丢失，执行自动回滚"
+            );
             let _ = state.switcher.rollback(true).await;
             return Err(
                 "ZCode 启动后拒绝了这个登录态（凭据在几秒内被清空），已自动回滚到切换前的账号"
@@ -204,8 +217,6 @@ pub async fn account_switch(
         object.insert("verified".into(), json!(restarted));
     }
     let _ = app.emit("account:switched", json!({ "id": id, "name": account.name }));
-    // 网关池跟随当前账号：登录态已落盘，导入由后台任务执行，失败只提示不打断
-    spawn_gateway_sync(&app);
     Ok(outcome)
 }
 
@@ -235,8 +246,6 @@ async fn switch_probe(state: &AppState, account: &zs_core::store::Account) -> Va
 pub async fn account_rollback(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Value> {
     let outcome = state.switcher.rollback(true).await.map_err(err)?;
     let _ = app.emit("account:switched", json!({ "rolledBack": true }));
-    // 回滚也换了登录态，网关池同样要跟上
-    spawn_gateway_sync(&app);
     serde_json::to_value(&outcome).map_err(err)
 }
 
@@ -338,10 +347,12 @@ pub async fn quota_refresh(
 /// 仪表盘汇总：当前账号 + 全部账号（含额度缓存）+ 统计 + 预测。
 #[tauri::command]
 pub fn quota_overview(state: State<'_, AppState>) -> CmdResult<Value> {
-    let accounts = state.store.list_accounts(false).map_err(err)?;
+    let accounts = state.store.list_accounts_with_health(now_ms()).map_err(err)?;
     let fingerprint = state.store.current_fingerprint().map_err(err)?;
     let current_id = fingerprint.as_ref().map(|fp| fp.short_id.clone());
-    let current = current_id.as_deref().and_then(|id| state.store.read_account(id));
+    let current = current_id
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|account| account.id == id).cloned());
 
     // 「低额度账号」按设置里的阈值统计，不能写死一个数
     let summary = build_summary(&accounts, state.settings().low_quota_threshold_pct);
@@ -385,12 +396,57 @@ fn build_summary(accounts: &[zs_core::Account], low_threshold_pct: f64) -> Value
                 .is_some_and(|used| 100.0 - used < low_threshold_pct)
         })
         .count();
+    let expired_count = accounts
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.session_health.as_ref().map(|h| h.status.as_str()),
+                Some("expired" | "invalid")
+            )
+        })
+        .count();
+    let expiring_count = accounts
+        .iter()
+        .filter(|a| a.session_health.as_ref().map(|h| h.status.as_str()) == Some("expiring"))
+        .count();
     json!({
         "todayKey": today_key,
         "today": today,
         "allRemaining": remaining,
         "lowCount": low_count,
+        "expiredCount": expired_count,
+        "expiringCount": expiring_count,
     })
+}
+
+/// 本地只读检测全部已存账号的登录态（解密 + ZCode 验收规则 + JWT 过期时间，零网络流量）。
+#[tauri::command]
+pub fn account_check_sessions(state: State<'_, AppState>) -> CmdResult<Value> {
+    let accounts = state.store.list_accounts_with_health(now_ms()).map_err(err)?;
+    let mut expired = 0usize;
+    let mut expiring = 0usize;
+    let mut invalid = 0usize;
+    let mut items = Vec::with_capacity(accounts.len());
+    for account in &accounts {
+        match account.session_health.as_ref().map(|h| h.status.as_str()) {
+            Some("expired") => expired += 1,
+            Some("expiring") => expiring += 1,
+            Some("invalid") => invalid += 1,
+            _ => {}
+        }
+        items.push(json!({
+            "id": account.id,
+            "name": account.name,
+            "sessionHealth": account.session_health,
+        }));
+    }
+    Ok(json!({
+        "checked": accounts.len(),
+        "expired": expired,
+        "expiring": expiring,
+        "invalid": invalid,
+        "accounts": items,
+    }))
 }
 
 #[tauri::command]
@@ -426,8 +482,14 @@ pub fn settings_get(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn settings_update(state: State<'_, AppState>, patch: Value) -> CmdResult<Settings> {
-    state.update_settings(&patch).map_err(err)
+pub fn settings_update(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    patch: Value,
+) -> CmdResult<Settings> {
+    let updated = state.update_settings(&patch).map_err(err)?;
+    apply_window_transparency(&window, updated.transparency);
+    Ok(updated)
 }
 
 /// 语言变更后重建托盘菜单（托盘是原生 UI，拿不到前端的响应式语言状态）。
@@ -435,59 +497,6 @@ pub fn settings_update(state: State<'_, AppState>, patch: Value) -> CmdResult<Se
 #[tauri::command]
 pub fn tray_refresh_language(app: AppHandle, state: State<'_, AppState>) -> bool {
     crate::set_tray_language(&app, &state.settings().language)
-}
-
-/// 从网关库导入**可切换**账号：解密网关 enc:v1 令牌 → 用本机 ZCode 主密钥重加密 → 写快照。
-///
-/// 与 `gateway_db_snapshot` 的区别：那条命令只读元数据（不碰凭据），这条会读取
-/// `data/secret.key` 与 `accounts.enc_tokens`，因此只在用户显式点击时调用；
-/// **不改写网关库，也不写 ZCode 的 credentials.json**（真正写入发生在「切换」时）。
-#[tauri::command]
-pub fn gateway_import_accounts(state: State<'_, AppState>, root_dir: Option<String>) -> CmdResult<Value> {
-    let override_dir = root_dir.or_else(|| state.settings().gateway.root_dir.clone());
-    let supervisor = GatewaySupervisor::discover(override_dir.as_deref())
-        .ok_or_else(|| "未找到本机网关安装，请在设置里指定网关根目录".to_string())?;
-    let data_dir = supervisor.data_dir().to_path_buf();
-    let report = zs_core::gatewayimport::import_from_gateway(&state.paths, &data_dir).map_err(err)?;
-    Ok(json!({
-        "dataDir": data_dir.display().to_string(),
-        "imported": report.imported.iter().map(|a| json!({
-            "id": a.id, "name": a.name, "provider": a.provider, "created": a.created,
-        })).collect::<Vec<_>>(),
-        "skipped": report.skipped.iter().map(|s| json!({
-            "label": s.label, "reason": s.reason,
-        })).collect::<Vec<_>>(),
-    }))
-}
-
-/// 只读读取网关 SQLite：账号池元数据、余额、领卡记录。
-///
-/// **不碰凭据**（enc_tokens / device_mid / secret.key / cookies 都不读）；网关没装、
-/// 库不存在、结构不符时一律返回 `available: false` + 原因，不抛错——这是展示性信息，
-/// 不该让整页报错。`rootDir` 为空时按设置 → 自动探测。
-#[tauri::command]
-pub fn gateway_db_snapshot(state: State<'_, AppState>, root_dir: Option<String>) -> Value {
-    let override_dir = root_dir
-        .or_else(|| state.settings().gateway.root_dir.clone());
-    let Some(supervisor) = GatewaySupervisor::discover(override_dir.as_deref()) else {
-        return json!({ "available": false, "reason": "gateway-missing" });
-    };
-    let data_dir = supervisor.data_dir().to_path_buf();
-    match zs_core::gatewaydb::read_snapshot(&data_dir) {
-        Ok(Some(snapshot)) => match serde_json::to_value(snapshot) {
-            Ok(mut value) => {
-                value["available"] = json!(true);
-                value
-            }
-            Err(e) => json!({ "available": false, "reason": err(e) }),
-        },
-        Ok(None) => json!({
-            "available": false,
-            "reason": "db-missing",
-            "dataDir": data_dir.display().to_string(),
-        }),
-        Err(e) => json!({ "available": false, "reason": err(e) }),
-    }
 }
 
 /// 查询可领活动（**只读**，不执行领取）。
@@ -537,6 +546,78 @@ pub async fn claim_refresh(
         "accountName": context.account_name,
         "cooling": { "active": cooling, "remainingSecs": zs_core::risk::cooling_remaining_secs(&state.paths, &account_id) },
         "note": "effectiveAt=0 表示立即生效；null 表示上游未下发，需领取后确认",
+    }))
+}
+
+/// 扫描全部已存账号的可领活动（只读），结果写进活动看板并返回待领清单，供「一键领取全部账号」依次发起。
+#[tauri::command]
+pub async fn claim_refresh_all(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> CmdResult<Value> {
+    let force = force.unwrap_or(false);
+    let accounts = state.store.list_accounts_with_health(now_ms()).map_err(err)?;
+    let claimed = state.store.claimed_plan_keys();
+    let mut scanned = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut items: Vec<Value> = Vec::new();
+
+    for (idx, account) in accounts.iter().enumerate() {
+        let unhealthy = matches!(
+            account.session_health.as_ref().map(|h| h.status.as_str()),
+            Some("expired" | "invalid")
+        );
+        if unhealthy || (!force && zs_core::risk::is_cooling(&state.paths, &account.id)) {
+            skipped += 1;
+            continue;
+        }
+        if idx > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let Ok(context) = claim_context(&state, Some(&account.id)) else {
+            failed += 1;
+            continue;
+        };
+        let client = claim_client(&state, &context);
+        match zs_core::claim::collect_claimable(
+            &client,
+            state.store.decryptor(),
+            &context.credentials,
+            context.config.as_ref(),
+            context.device_mid.as_deref(),
+        )
+        .await
+        {
+            Ok((plans, _)) => {
+                scanned += 1;
+                scheduler::note_refreshed(&state, &account.id, &account.name, &plans);
+                for plan in plans {
+                    let key = format!("{}:{}", account.id, plan.plan_id);
+                    if claimed.contains(&key) {
+                        continue;
+                    }
+                    items.push(json!({
+                        "accountId": account.id,
+                        "accountName": account.name,
+                        "plan": plan,
+                    }));
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                zs_core::risk::observe_upstream_failure(&state.paths, &account.id, &error.to_string());
+                tracing::warn!(target: "activity", "批量扫描活动失败 account={} error={}", zs_core::activity::mask_id(&account.id), error);
+            }
+        }
+    }
+
+    Ok(json!({
+        "scanned": scanned,
+        "skipped": skipped,
+        "failed": failed,
+        "totalPlans": items.len(),
+        "items": items,
     }))
 }
 
@@ -854,274 +935,6 @@ pub fn autostart_set(enable: bool) -> CmdResult<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// 网关
-// ---------------------------------------------------------------------------
-
-fn supervisor_or_err(state: &AppState) -> CmdResult<GatewaySupervisor> {
-    GatewaySupervisor::discover(state.settings().gateway.root_dir.as_deref())
-        .ok_or_else(|| "未找到本机网关安装（可在设置里指定根目录）".into())
-}
-
-/// 网关进程不在时直接说「未运行」。ports.json 在网关退出后仍会留着，
-/// 不先判进程就去读它，报出来的会是「连接失败」这种看不出原因的底层错误。
-async fn ensure_gateway_running(supervisor: &GatewaySupervisor) -> CmdResult<()> {
-    let status = supervisor.status().await;
-    if status.running {
-        return Ok(());
-    }
-    // 通用原因（「网关未运行」）下面本来就要说，只复述更具体的那些
-    let reason = status
-        .error
-        .as_deref()
-        .filter(|reason| *reason != zs_core::gateway::GATEWAY_NOT_RUNNING)
-        .map(|reason| format!("（{reason}）"))
-        .unwrap_or_default();
-    Err(format!("网关未运行{reason}，请先在「API 网关」页启动"))
-}
-
-/// 本进程亲手拉起的网关 pid。supervisor 每条命令临时创建、不保存子进程句柄，
-/// 「本应用托管」还是「接管外部实例」只能记在这里，由 gateway_status 回填进状态。
-static APP_STARTED_GATEWAY: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
-
-fn started_gateway_pid() -> Option<u32> {
-    *APP_STARTED_GATEWAY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn remember_started_gateway(pid: Option<u32>) {
-    *APP_STARTED_GATEWAY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = pid;
-}
-
-/// 只有「进程在运行，且 pid 正是本进程拉起的那个」才算本应用托管。
-fn with_app_managed(mut status: GatewayStatus) -> GatewayStatus {
-    status.managed = status.running && status.pid == started_gateway_pid();
-    status
-}
-
-async fn gateway_password(state: &AppState, supervisor: &GatewaySupervisor) -> CmdResult<String> {
-    let configured = state.settings().gateway.admin_password;
-    if !configured.is_empty() {
-        return Ok(configured);
-    }
-    supervisor
-        .read_admin_password_file()
-        .ok_or_else(|| "管理密码未配置（设置或 data/admin-password.txt 均为空）".into())
-}
-
-/// 控制台登录：校验管理密码并持久化，供后续命令复用会话。
-#[tauri::command]
-pub async fn gateway_login(state: State<'_, AppState>, password: String) -> CmdResult<Value> {
-    let password = password.trim().to_string();
-    if password.is_empty() {
-        return Err("管理密码不能为空".into());
-    }
-    let supervisor = supervisor_or_err(&state)?;
-    ensure_gateway_running(&supervisor).await?;
-    let ports = supervisor
-        .read_ports()
-        .ok_or_else(|| "网关未启动（无 ports.json）".to_string())?;
-    let mut client = GatewayClient::new(ports.web_port, ports.gateway_port);
-    client.login(&password).await.map_err(err)?;
-    state
-        .update_settings(&json!({ "gateway": { "adminPassword": password } }))
-        .map_err(err)?;
-    Ok(json!({ "ok": true }))
-}
-
-async fn gateway_client(state: &AppState) -> CmdResult<GatewayClient> {
-    let supervisor = supervisor_or_err(state)?;
-    ensure_gateway_running(&supervisor).await?;
-    let ports = supervisor
-        .read_ports()
-        .ok_or_else(|| "网关未启动（无 ports.json）".to_string())?;
-    let mut client = GatewayClient::new(ports.web_port, ports.gateway_port);
-    let password = gateway_password(state, &supervisor).await?;
-    client.login(&password).await.map_err(err)?;
-    Ok(client)
-}
-
-/// 登录 → 执行 op → 401 时重登录重试一次。
-async fn with_gateway<T, F>(state: &AppState, op: impl Fn(GatewayClient) -> F) -> CmdResult<T>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T, ZsError>>,
-{
-    let client = gateway_client(state).await?;
-    let mut result = op(client).await;
-    if matches!(&result, Err(ZsError::GatewayUnauthorized)) {
-        let client = gateway_client(state).await?;
-        result = op(client).await;
-    }
-    result.map_err(err)
-}
-
-fn boxed<T: Send + 'static>(
-    fut: impl Future<Output = Result<T, ZsError>> + Send + 'static,
-) -> Pin<Box<dyn Future<Output = Result<T, ZsError>> + Send>> {
-    Box::pin(fut)
-}
-
-/// 切换/回滚完成后把当前登录态同步进网关账号池（后台执行，不阻塞切换返回）。
-///
-/// 同步是「跟随」而不是「必须」：设置关了、网关没在运行，都静默跳过（这不是错误，不该弹提示）；
-/// 网关在运行但导入失败（如管理密码失效）才发 `gateway:sync-failed`，成功发 `gateway:synced`。
-/// 前端用 `gateway:synced` 在账号卡片标「网关已同步」，`gateway:accounts-changed` 刷新网关池表格。
-fn spawn_gateway_sync(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<AppState>();
-        if !state.settings().gateway.sync_on_switch {
-            return;
-        }
-        let Some(supervisor) = GatewaySupervisor::discover(state.settings().gateway.root_dir.as_deref()) else {
-            return;
-        };
-        if !supervisor.status().await.running {
-            return;
-        }
-        let account_id = state.switcher.live_short_id();
-        let result = with_gateway(&state, |client| boxed(async move { client.import_local().await })).await;
-        match result {
-            Ok(value) => {
-                let _ = app.emit("gateway:accounts-changed", json!({}));
-                let _ = app.emit("gateway:synced", json!({
-                    "accountId": account_id,
-                    "imported": value.get("imported").cloned().unwrap_or(Value::Null),
-                }));
-            }
-            Err(error) => {
-                tracing::warn!("切换后同步网关失败：{error}");
-                let _ = app.emit("gateway:sync-failed", json!({ "message": error.to_string() }));
-            }
-        }
-    });
-}
-
-#[tauri::command]
-pub async fn gateway_status(state: State<'_, AppState>) -> CmdResult<GatewayStatus> {
-    let supervisor = supervisor_or_err(&state)?;
-    let mut status = supervisor.status().await;
-    // 「未运行」本身界面已经写了；通用原因不重复展示，只留更具体的那些（如 pid 被其他程序占用）
-    if status.error.as_deref() == Some(zs_core::gateway::GATEWAY_NOT_RUNNING) {
-        status.error = None;
-    }
-    Ok(with_app_managed(status))
-}
-
-#[tauri::command]
-pub async fn gateway_start(app: AppHandle, state: State<'_, AppState>) -> CmdResult<GatewayStatus> {
-    let supervisor = supervisor_or_err(&state)?;
-    let mut supervisor = supervisor;
-    let was_running = supervisor.status().await.running;
-    let status = supervisor.start().await.map_err(err)?;
-    // 只有这次确实是本应用 spawn 的才算「托管」；接管一个已在运行的外部实例不算
-    if !was_running {
-        remember_started_gateway(status.pid.filter(|_| status.running));
-    }
-    let _ = app.emit("gateway:status", json!({ "running": status.running, "version": status.version }));
-    Ok(status)
-}
-
-/// 重启网关：先停后起。已在运行时 `gateway_start` 只会原样返回，所以「重启」必须是单独的命令。
-#[tauri::command]
-pub async fn gateway_restart(app: AppHandle, state: State<'_, AppState>) -> CmdResult<GatewayStatus> {
-    let supervisor = supervisor_or_err(&state)?;
-    let mut supervisor = supervisor;
-    let status = supervisor.restart().await.map_err(err)?;
-    remember_started_gateway(status.pid.filter(|_| status.running));
-    let _ = app.emit("gateway:status", json!({ "running": status.running, "version": status.version }));
-    Ok(status)
-}
-
-#[tauri::command]
-pub async fn gateway_stop(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    let supervisor = supervisor_or_err(&state)?;
-    let mut supervisor = supervisor;
-    supervisor.stop().await.map_err(err)?;
-    remember_started_gateway(None);
-    let _ = app.emit("gateway:status", json!({ "running": false }));
-    Ok(())
-}
-
-/// 网关运行日志的最近若干行（已脱敏）。日志是落盘的，网关没在运行也能看。
-#[tauri::command]
-pub fn gateway_log_tail(state: State<'_, AppState>, lines: Option<u32>) -> CmdResult<Vec<String>> {
-    let supervisor = supervisor_or_err(&state)?;
-    let lines = lines.unwrap_or(120).clamp(1, 500) as usize;
-    zs_core::gateway::log_tail(supervisor.data_dir(), lines).map_err(err)
-}
-
-#[tauri::command]
-pub async fn gateway_accounts(state: State<'_, AppState>) -> CmdResult<Vec<zs_core::gateway::GatewayAccount>> {
-    with_gateway(&state, |client| boxed(async move { client.accounts().await })).await
-}
-
-#[tauri::command]
-pub async fn gateway_import_local(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Value> {
-    let result = with_gateway(&state, |client| boxed(async move { client.import_local().await })).await?;
-    // 手动导入与切换后的自动同步发同一组事件，账号卡片的「网关已同步」状态两边一致
-    let account_id = state.switcher.live_short_id();
-    let _ = app.emit("gateway:accounts-changed", json!({}));
-    let _ = app.emit("gateway:synced", json!({
-        "accountId": account_id,
-        "imported": result.get("imported").cloned().unwrap_or(Value::Null),
-    }));
-    Ok(result)
-}
-
-#[tauri::command]
-pub async fn gateway_keys(state: State<'_, AppState>) -> CmdResult<Vec<zs_core::gateway::GatewayKey>> {
-    with_gateway(&state, |client| boxed(async move { client.keys().await })).await
-}
-
-#[tauri::command]
-pub async fn gateway_key_create(state: State<'_, AppState>, name: String) -> CmdResult<Value> {
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err("密钥名称不能为空".into());
-    }
-    let key_name = name.clone();
-    with_gateway(&state, |client| {
-        let key_name = key_name.clone();
-        boxed(async move { client.create_key(&key_name).await })
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn gateway_key_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    let key_id = id.clone();
-    with_gateway(&state, |client| {
-        let key_id = key_id.clone();
-        boxed(async move { client.delete_key(&key_id).await })
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn gateway_usage(state: State<'_, AppState>, hours: Option<u32>) -> CmdResult<Value> {
-    let hours = hours.unwrap_or(24).clamp(1, 720);
-    with_gateway(&state, |client| boxed(async move { client.usage_stats(hours).await })).await
-}
-
-/// /v1/models（Bearer 用网关密钥，不用管理密码）。
-#[tauri::command]
-pub async fn gateway_models(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
-    let api_key = state.settings().gateway.gateway_key;
-    if api_key.trim().is_empty() {
-        return Err("网关密钥未配置（设置 → API 网关）".into());
-    }
-    let supervisor = supervisor_or_err(&state)?;
-    ensure_gateway_running(&supervisor).await?;
-    let ports = supervisor.read_ports().ok_or("网关未启动（无 ports.json）")?;
-    let client = GatewayClient::new(ports.web_port, ports.gateway_port);
-    client.models(&api_key).await.map_err(err)
-}
-
-// ---------------------------------------------------------------------------
 // 诊断
 // ---------------------------------------------------------------------------
 
@@ -1155,11 +968,7 @@ pub async fn diag_export(app: AppHandle, state: State<'_, AppState>) -> CmdResul
         return Ok(json!({ "picked": false }));
     };
     let path = file.into_path().map_err(err)?;
-    let gateway = match GatewaySupervisor::discover(state.settings().gateway.root_dir.as_deref()) {
-        Some(supervisor) => Some(supervisor.status().await),
-        None => None,
-    };
-    let text = serde_json::to_string_pretty(&diag_snapshot(&state, gateway.as_ref())).map_err(err)?;
+    let text = serde_json::to_string_pretty(&diag_snapshot(&state)).map_err(err)?;
     zs_core::paths::atomic_write(&path, &text).map_err(err)?;
     tracing::info!("诊断日志已导出：{}", path.display());
     Ok(json!({ "picked": true, "path": path.to_string_lossy() }))
@@ -1167,7 +976,7 @@ pub async fn diag_export(app: AppHandle, state: State<'_, AppState>) -> CmdResul
 
 /// 诊断快照的组装：环境、设置、账号状态、活动看板、探测节奏、领取历史、日志片段。
 /// 只收排查要用的字段；账号名、套餐名这类上游文本过一遍 `scrub`，凭据只数个数、不取值。
-fn diag_snapshot(state: &AppState, gateway: Option<&GatewayStatus>) -> Value {
+fn diag_snapshot(state: &AppState) -> Value {
     let settings = state.settings();
     let paths = &state.paths;
     let scrub = zs_core::diag::scrub;
@@ -1278,19 +1087,12 @@ fn diag_snapshot(state: &AppState, gateway: Option<&GatewayStatus>) -> Value {
             "claimAtEffective": settings.claim_at_effective,
             "clientAppVersion": settings.client_app_version,
             "language": settings.language,
-            "gateway": {
-                "autoStart": settings.gateway.auto_start,
-                "rootDir": settings.gateway.root_dir,
-                "hasAdminPassword": !settings.gateway.admin_password.is_empty(),
-                "hasGatewayKey": !settings.gateway.gateway_key.is_empty(),
-            },
         },
         "version": zs_core::diag::read_version_status(paths, &settings.client_app_version),
         "accounts": accounts,
         "activities": activities,
         "probe": probe,
         "claimHistory": claim_history,
-        "gateway": gateway.map(|status| json!(status)),
         "logTail": zs_core::diag::log_tail(paths, 200),
     })
 }
@@ -1389,113 +1191,6 @@ pub fn launch_zcode(state: State<'_, AppState>) -> CmdResult<String> {
     state.switcher.launch_zcode().map(|exe| exe.display().to_string()).map_err(err)
 }
 
-/// 通过网关的 OAuth 授权流程添加账号。
-///
-/// 登录在**浏览器**里完成，回调由网关自己接（`zcode://oauth/callback`），本应用不碰 code/token：
-/// 只发起流程、打开授权页、轮询状态；成功后只把本次授权新增 / 刷新的网关账号落成快照，
-/// 不会把用户已在应用里删掉、但网关里还留着的账号重新同步回来。
-#[tauri::command]
-pub async fn gateway_oauth_login(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    provider: Option<String>,
-) -> CmdResult<Value> {
-    let mut supervisor = supervisor_or_err(&state)?;
-    if !supervisor.status().await.running {
-        let status = supervisor.start().await.map_err(err)?;
-        remember_started_gateway(status.pid.filter(|_| status.running));
-    }
-    let data_dir = supervisor.data_dir().to_path_buf();
-    // 授权前记下网关账号池的令牌指纹；成功后只导入本次新增 / 刷新的账号，
-    // 避免把用户在应用里删掉、但网关里还留着的账号又全量同步回来。
-    let before = zs_core::gatewayimport::gateway_token_snapshot(&data_dir).ok();
-    let provider = provider.unwrap_or_else(|| "zai".into());
-    let flow = with_gateway(&state, |client| {
-        let provider = provider.clone();
-        boxed(async move { client.oauth_start(&provider).await })
-    })
-    .await?;
-    let flow_id = flow
-        .get("flow_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or("网关未返回 flow_id（网关版本可能不兼容）")?;
-    let url = flow
-        .get("authorize_url")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or("网关未返回授权链接（网关版本可能不兼容）")?;
-    zs_core::shellopen::open_url(&url).map_err(err)?;
-    let _ = app.emit(
-        "login:progress",
-        json!({ "message": "已在浏览器打开授权页，请完成登录（完成后本窗口会自动继续）" }),
-    );
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(300);
-    let mut last = String::new();
-    loop {
-        if std::time::Instant::now() > deadline {
-            let _ = with_gateway(&state, |client| {
-                let id = flow_id.clone();
-                boxed(async move { client.oauth_cancel(&id).await })
-            })
-            .await;
-            return Err("等待授权超时（5 分钟），已取消本次登录".into());
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let status = with_gateway(&state, |client| {
-            let id = flow_id.clone();
-            boxed(async move { client.oauth_status(&id).await })
-        })
-        .await?;
-        let now = status.get("status").and_then(Value::as_str).unwrap_or("pending").to_string();
-        if now != last {
-            last = now.clone();
-            let _ = app.emit("login:progress", json!({ "message": oauth_progress_text(&now) }));
-        }
-        match now.as_str() {
-            "done" => break,
-            "cancelled" => return Err("授权已取消，未添加账号".to_string()),
-            "failed" | "expired" => {
-                let reason = status
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                return Err(if reason.is_empty() {
-                    format!("授权未完成（{}）", oauth_progress_text(&now))
-                } else {
-                    format!("授权失败：{reason}")
-                });
-            }
-            _ => {}
-        }
-    }
-
-    let report = zs_core::gatewayimport::import_changed_since(&state.paths, &data_dir, before.as_ref()).map_err(err)?;
-    Ok(json!({
-        "provider": provider,
-        "imported": report.imported.iter().map(|a| json!({
-            "id": a.id, "name": a.name, "provider": a.provider, "created": a.created,
-        })).collect::<Vec<_>>(),
-        "skipped": report.skipped.iter().map(|s| json!({
-            "label": s.label, "reason": s.reason,
-        })).collect::<Vec<_>>(),
-    }))
-}
-
-fn oauth_progress_text(status: &str) -> &'static str {
-    match status {
-        "pending" => "等待在浏览器中完成授权…",
-        "done" => "授权完成，正在导入账号…",
-        "expired" => "授权已过期，请重新发起",
-        "cancelled" => "授权已取消",
-        "failed" => "授权失败",
-        _ => "授权进行中…",
-    }
-}
-
 /// 浏览器登录添加：拉起 ZCode CLI login，进度经 login:progress 事件推送。
 #[tauri::command]
 pub async fn login_browser_add(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Value> {
@@ -1532,6 +1227,43 @@ pub fn window_toggle_maximize(window: tauri::WebviewWindow) -> CmdResult<bool> {
 #[tauri::command]
 pub fn window_close(window: tauri::WebviewWindow) -> CmdResult<()> {
     window.close().map_err(err)
+}
+
+/// 实时应用主窗口透明度（0 = 完全不透明，30 = 30% 透明；仅 Windows 通过 WS_EX_LAYERED 实现）。
+#[tauri::command]
+pub fn window_set_transparency(window: tauri::WebviewWindow, transparency: f64) -> CmdResult<()> {
+    apply_window_transparency(&window, transparency);
+    Ok(())
+}
+
+pub(crate) fn apply_window_transparency(window: &tauri::WebviewWindow, transparency_pct: f64) {
+    let pct = if transparency_pct.is_finite() {
+        transparency_pct.clamp(0.0, 45.0)
+    } else {
+        0.0
+    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+            WS_EX_LAYERED,
+        };
+        if let Ok(hwnd) = window.hwnd() {
+            let hwnd = hwnd.0;
+            let alpha = ((1.0 - pct / 100.0) * 255.0).round().clamp(140.0, 255.0) as u8;
+            unsafe {
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if (style & WS_EX_LAYERED as i32) == 0 {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+                }
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, pct);
+    }
 }
 
 #[tauri::command]

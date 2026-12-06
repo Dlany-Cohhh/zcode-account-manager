@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue'
-import { Bolt, FolderOpen, Stethoscope } from 'lucide-vue-next'
+import { FolderOpen, Stethoscope } from 'lucide-vue-next'
+import BrandIcon from '../components/BrandIcon.vue'
 import { useAppStore } from '../store'
 import { call } from '../api'
 import { t } from '../i18n'
@@ -12,8 +13,10 @@ const openDataDir = () => call('open_data_dir').catch((e) => store.toast('bad', 
 <template>
   <div>
     <div class="card" style="text-align:center;padding:36px">
-      <Bolt :size="36" style="color:var(--accent)" fill="currentColor" />
-      <div style="font-size:18px;font-weight:500;margin:10px 0 2px">zcode-switch</div>
+      <div style="display:inline-flex;justify-content:center;margin-bottom:4px">
+        <BrandIcon :size="54" />
+      </div>
+      <div style="font-size:20px;font-weight:600;letter-spacing:.02em;margin:8px 0 2px">ZDeck</div>
       <div class="num small muted">v{{ version }} · Tauri 2 + Vue 3 + Rust</div>
       <div class="row" style="justify-content:center;gap:8px;margin:18px 0">
         <button class="btn" disabled :title="t('about.updateHint')">{{ t('about.checkUpdate') }}</button>

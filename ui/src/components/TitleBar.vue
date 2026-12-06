@@ -1,5 +1,6 @@
 <script setup>
-import { Bolt, Minus, Square, X } from 'lucide-vue-next'
+import { Minus, Square, X } from 'lucide-vue-next'
+import BrandIcon from './BrandIcon.vue'
 import { useAppStore } from '../store'
 import { call } from '../api'
 import { t } from '../i18n'
@@ -11,13 +12,13 @@ const close = () => call('window_close')
 
 <template>
   <header class="titlebar" data-tauri-drag-region>
-    <div class="brand"><Bolt :size="15" fill="currentColor" /> zcode-switch</div>
+    <div class="brand">
+      <BrandIcon :size="24" />
+      <span>ZDeck</span>
+    </div>
     <div class="drag" data-tauri-drag-region></div>
     <div class="meta">
-      <span class="row" style="gap:6px">
-        <i class="dot" :class="store.gateway?.running ? 'on' : ''"></i>
-        {{ store.gateway?.running ? t('titlebar.gatewayOn', { port: store.gateway.gatewayPort }) : t('titlebar.gatewayOff') }}
-      </span>
+      <i class="dot" :class="store.current ? 'on' : ''"></i>
       <span class="num">{{ store.current?.name || store.overview?.fingerprint?.name || store.overview?.fingerprint?.email || t('titlebar.noAccount') }}</span>
     </div>
     <div class="win-btns">

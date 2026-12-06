@@ -8,33 +8,6 @@ use crate::paths::{atomic_write, read_json_file, Paths};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
-pub struct GatewaySettings {
-    /// sidecar 安装根目录（含 zcode2api.exe）；空 = 自动探测
-    pub root_dir: Option<String>,
-    /// 控制台管理密码（data/admin-password.txt 的值）
-    pub admin_password: String,
-    /// /v1 网关调用密钥（控制台「密钥」创建）
-    pub gateway_key: String,
-    /// 应用启动时自动拉起网关
-    pub auto_start: bool,
-    /// 切换/回滚完成后自动把当前登录态导入网关账号池（网关在运行才生效）
-    pub sync_on_switch: bool,
-}
-
-impl Default for GatewaySettings {
-    fn default() -> Self {
-        Self {
-            root_dir: None,
-            admin_password: String::new(),
-            gateway_key: String::new(),
-            auto_start: false,
-            sync_on_switch: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub version: u32,
     /// 低额度阈值（剩余比例 %）
@@ -72,7 +45,6 @@ pub struct Settings {
     /// ZCode.exe 路径。留空 = 自动探测；探测到后会自动写回这里作为缓存，
     /// 这样 ZCode 没在运行时也能拉起 / 切换（旧版只能从运行中的进程取路径）。
     pub zcode_exe: Option<String>,
-    pub gateway: GatewaySettings,
 }
 
 impl Default for Settings {
@@ -97,7 +69,6 @@ impl Default for Settings {
             claim_at_effective: false,
             client_app_version: "4.1.2".into(),
             zcode_exe: None,
-            gateway: GatewaySettings::default(),
         }
     }
 }
@@ -168,16 +139,15 @@ mod tests {
     }
 
     #[test]
-    fn patch_update_merges_nested() {
+    fn patch_update_merges_fields() {
         let (paths, _dir) = temp_paths();
         let updated = Settings::update(
             &paths,
-            &serde_json::json!({ "gateway": { "adminPassword": "pw" }, "theme": "light" }),
+            &serde_json::json!({ "theme": "light", "lowQuotaThresholdPct": 15.0 }),
         )
         .unwrap();
         assert_eq!(updated.theme, "light");
-        assert_eq!(updated.gateway.admin_password, "pw");
-        assert!(!updated.gateway.auto_start);
+        assert_eq!(updated.low_quota_threshold_pct, 15.0);
         assert_eq!(updated.poll_interval_minutes, 5);
     }
 
@@ -205,24 +175,6 @@ mod tests {
         assert!(updated.auto_claim);
         assert!(!updated.claim_at_effective, "没提到的开关保持默认关");
         assert!(Settings::load(&paths).activity_probe);
-    }
-
-    #[test]
-    fn gateway_sync_on_switch_defaults_on_and_can_be_turned_off() {
-        let (paths, _dir) = temp_paths();
-        // 旧 settings.json 没有该字段时按默认 true 读回（serde default 走结构体 Default）
-        assert!(Settings::load(&paths).gateway.sync_on_switch);
-        let updated = Settings::update(
-            &paths,
-            &serde_json::json!({ "gateway": { "syncOnSwitch": false } }),
-        )
-        .unwrap();
-        assert!(!updated.gateway.sync_on_switch);
-        assert!(!Settings::load(&paths).gateway.sync_on_switch, "关掉后要落盘");
-        // 只改 syncOnSwitch 不应连累其他网关设置
-        assert!(Settings::load(&paths).gateway.sync_on_switch == false);
-        let round_trip = Settings::update(&paths, &serde_json::json!({})).unwrap();
-        assert!(!round_trip.gateway.sync_on_switch, "空 patch 不恢复默认");
     }
 
     /// 表单里把数字框清空再保存，patch 会带 `""`：必须报错，不能回退成旧值还让界面提示「已保存」。

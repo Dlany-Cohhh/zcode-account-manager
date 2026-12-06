@@ -171,6 +171,39 @@ zcode-switch/
 
 接管逻辑：读 ports.json → 进程存活？（pid 反查 exe 路径）→ /healthz 通过即「已接管」；否则按设置里 sidecar 路径 spawn `zcode2api.exe --root <dir>`，轮询 ports.json + /healthz 就绪（≤15s）。崩溃自动重启（指数退避，最多 5 次）。
 
+### 5.1 账号与网关统一口径（2026-12-06，Milestone 1）
+
+为消除「ZCode 实时登录态 / 本地快照 / 网关池」三份真相割裂，并为后续内嵌 Rust 网关（`BuiltinProxyBackend`）留出平滑演进边界，新增统一聚合层与持久化辅助缓存：
+
+- **规范主键**：以 `user_id` 为唯一主键（`canonicalId`）；网关侧无法解析 `user_id` 时退回 `gw:<gateway_id>`。
+- **统一模型（`crates/zs-core/src/unified.rs`）**：`UnifiedAccount` 对外 camelCase，汇总：
+  - `local`：`{ exists, shortId, isLive, source, zcodeReady, zcodeIssues[], updatedAt }`（内置 `session::check_session` 预检）；
+  - `gateway`：`{ inPool, gatewayId, label, status, hasJwt, lastError, lastUsedAt, ignored, balances[] }`；
+  - `quota`：本地 billing 优先，缺失时回退网关 `last_balance` 并标明来源（`local | gateway`）。
+- **无凭据映射索引（`%APPDATA%\zcode-switch\gateway-links.json`）**：仅存 `{ gatewayId, label, userId, shortId, updatedAt }`，**绝不存 Token 或密文**；每次从网关导入或扫描映射时更新，彻底替代重启即失忆的内存态 `gatewaySync`。
+- **project-key 持久化缓存（`%APPDATA%\zcode-switch\project-keys.json`）**：按 `user_id` 缓存历史见过的 `project-key-location:v1:...` 键值对（在 `capture_current` 与切换前自动沉淀），`gatewayimport` 优先查当前 `credentials.json`，缺失时回退该缓存，解决历史账号从网关导入被跳过的问题。
+- **可插拔网关后端（`GatewayBackend` trait）**：当前实现 `ExternalSidecarBackend`（封装现有 `zcode2api` sidecar），后续无缝扩展 `BuiltinProxyBackend`。
+- **设置项补充**：`gateway.ignoredAccountIds: string[]`（默认空，软隐藏网关库里残留的历史账号，不改写外部网关库）。
+- **新增命令**：`unified_accounts_list`（返回统一账号列表与汇总统计）、`gateway_ignore_account(gatewayId, ignored)`。
+
+### 5.2 内置 Rust 网关口径（2026-12-06，Milestone 2 + 3）
+
+在 `crates/zs-core/src/proxy.rs` 内嵌回环 HTTP/1.1 代理网关（`BuiltinProxy`），与 `Store` 共享唯一账号源，彻底消除外部进程、双数据库与管理密码：
+
+- **引擎与路由设置**（`settings.gateway`）：
+  - `engine`: `"builtin" | "external"`（默认 `"external"` 平滑兼容，可随时一键切换为 `"builtin"`）；
+  - `routingMode`: `"smartPool" | "followCurrent"`（默认 `"smartPool"`：按剩余额度降序自动轮询，429 自动冷却并故障转移；`followCurrent` 永远走 ZCode 当前活跃账号）；
+  - `builtinPort`: 默认 `6780`（与既有 IDE 配置无缝兼容）；
+  - `upstreamBaseUrl`: 默认 `https://zcode.z.ai/api/paas/v4`（可覆盖，用于自测或上游路径变化）。
+- **协议面**：
+  - `GET /healthz`（免鉴权）；
+  - `GET /v1/models`（Bearer / `x-api-key`）；
+  - `POST /v1/chat/completions`（OpenAI 兼容，支持非流式与 SSE `chunked` 流式透传）；
+  - `POST /v1/messages`（Anthropic Claude Code 兼容，自动与上游 OpenAI 协议互转，支持非流式与 Anthropic SSE 事件流）。
+- **本地密钥与用量账本**：
+  - `%APPDATA%\zcode-switch\builtin-keys.json`：仅存 `sha256(secret)` 与前缀，创建时一次性返回明文 `zs-...`；
+  - `%APPDATA%\zcode-switch\builtin-usage.json`：按小时 + 按账号记录代理请求数、成功率与输入/输出 Token，与 `Usage.vue` / `Gateway.vue` 统一展示。
+
 ## 6. 切换安全模型（buddy 语义 + 新护栏）
 
 1. 快照完整性：credentials.json 必需；config.json 不存在则写 null 并跳过该文件（4.1.2 布局）。

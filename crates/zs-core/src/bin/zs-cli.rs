@@ -1,7 +1,6 @@
 //! zcode-switch CLI（headless 场景与验证基线）。
 //!   zs-cli status / list / capture / use / quota / rename / delete / rollback / kill / launch
 //!   zs-cli claim-preview / diagnose / behavior / backup-export / buddy-import
-//!   zs-cli gateway-status / gateway-accounts / gateway-import-local / gateway-adopt
 //!
 //! 全局选项放在子命令前后都可以：
 //!   --lang zh|en  CLI 自己的文案用哪种语言（默认中文；核心库的错误信息不翻译）
@@ -21,7 +20,6 @@ use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
-use zs_core::gateway::{GatewayClient, GatewaySupervisor};
 use zs_core::switcher::{default_backend, Switcher};
 use zs_core::{backup, paths, BillingClient, Paths, Settings, Store, ZsError};
 
@@ -103,18 +101,6 @@ enum Commands {
     },
     /// 一次性导入 zcode-buddy 数据目录
     BuddyImport { dir: Option<PathBuf> },
-    /// 网关运行状态
-    GatewayStatus,
-    /// 网关账号池列表（需要设置里配置管理密码）
-    GatewayAccounts,
-    /// 把当前 ZCode 登录态导入网关账号池
-    GatewayImportLocal,
-    /// 从网关库导入**可切换**账号（解 enc:v1 → 用 ZCode 主密钥重加密）
-    GatewayAdopt {
-        /// 网关安装根目录或 data 目录；省略则自动探测
-        #[arg(long)]
-        root: Option<PathBuf>,
-    },
 }
 
 /// on | off
@@ -193,11 +179,6 @@ fn pick(flag: bool, yes: &'static str, no: &'static str) -> String {
     text::tr(if flag { yes } else { no })
 }
 
-/// `Option` 的人话打印：有值显示值，没值显示 `-`（不能直接 `{:?}`，会把 `Some(…)` 露给用户）。
-fn fmt_opt<T: std::fmt::Display>(value: Option<T>) -> String {
-    value.map(|item| item.to_string()).unwrap_or_else(|| "-".into())
-}
-
 fn display_path(path: &std::path::Path) -> String {
     path.display().to_string()
 }
@@ -269,39 +250,6 @@ async fn refresh_one(store: &Store, client: &BillingClient, account: &zs_core::A
             json!({ "id": account.id, "name": account.name, "ok": false, "error": error.to_string() })
         }
     }
-}
-
-async fn gateway_supervisor(settings: &Settings) -> Option<GatewaySupervisor> {
-    GatewaySupervisor::discover(settings.gateway.root_dir.as_deref())
-}
-
-async fn gateway_login(settings: &Settings, supervisor: &GatewaySupervisor) -> Result<GatewayClient, ZsError> {
-    // ports.json 在网关退出后仍会留着：先确认进程真的在，再登录——
-    // 否则报出来的是「连接失败」这种底层错误，用户看不出是「没启动」。
-    let status = supervisor.status().await;
-    if !status.running {
-        // 通用原因（「网关未运行」）下面本来就要说，只复述更具体的那些
-        let reason = status
-            .error
-            .as_deref()
-            .filter(|reason| *reason != zs_core::gateway::GATEWAY_NOT_RUNNING)
-            .map(|reason| text::tr_fmt("（{}）", &[&reason as &dyn std::fmt::Display]))
-            .unwrap_or_default();
-        return Err(msg!("网关未运行{}，请先启动网关（应用「API 网关」页，或网关目录的 scripts/start.ps1）", reason));
-    }
-    let ports = supervisor
-        .read_ports()
-        .ok_or_else(|| msg!("网关未启动（无 ports.json）"))?;
-    let mut client = GatewayClient::new(ports.web_port, ports.gateway_port);
-    let password = if settings.gateway.admin_password.is_empty() {
-        supervisor
-            .read_admin_password_file()
-            .ok_or_else(|| msg!("管理密码未配置（设置或 data/admin-password.txt 均为空）"))?
-    } else {
-        settings.gateway.admin_password.clone()
-    };
-    client.login(&password).await?;
-    Ok(client)
 }
 
 /// 一条命令跑完后的产出：JSON 模式下要么是结构化字段，要么把打印过的文本包进 output
@@ -392,28 +340,6 @@ async fn run(command: Commands) -> Result<Report, ZsError> {
                     json!({ "error": error.to_string() })
                 }
             };
-            let gateway = match gateway_supervisor(&settings).await {
-                Some(supervisor) => {
-                    let status = supervisor.status().await;
-                    say!(
-                        "网关         : {} {}",
-                        pick(status.running, "运行中", "未运行"),
-                        status
-                            .web_port
-                            .zip(status.gateway_port)
-                            .map(|(web, gateway)| format!("web:{web} gw:{gateway}"))
-                            .unwrap_or_default()
-                    );
-                    if let Some(version) = &status.version {
-                        say!("  版本       : {}", version);
-                    }
-                    Some(json!(status))
-                }
-                None => {
-                    say!("网关         : 未找到本机安装");
-                    None
-                }
-            };
             Ok(fields(json!({
                 "zcodeRunning": zcode_running,
                 "zcodeExe": zcode_exe.as_deref().map(display_path),
@@ -422,7 +348,6 @@ async fn run(command: Commands) -> Result<Report, ZsError> {
                 "dataDir": display_path(&paths.data_dir),
                 "canRollback": can_rollback,
                 "current": current,
-                "gateway": gateway,
             })))
         }
 
@@ -771,116 +696,6 @@ async fn run(command: Commands) -> Result<Report, ZsError> {
                 summary.imported,
                 summary.skipped,
                 summary.daily_added
-            );
-            Ok(Report::Printed)
-        }
-
-        Commands::GatewayStatus => {
-            let Some(supervisor) = gateway_supervisor(&settings).await else {
-                say!("网关：未找到本机安装（可在设置里指定根目录）");
-                return Ok(fields(json!({ "gateway": null, "found": false })));
-            };
-            let status = supervisor.status().await;
-            say!("根目录   : {}", status.root_dir.as_deref().unwrap_or("-"));
-            // 进程没在运行时，ports.json 里的 pid 只是上一次的记录，要如实说
-            let process = match status.pid {
-                Some(pid) if status.running => format!("pid {pid}"),
-                Some(pid) => text::tr_fmt("上次记录 pid {}", &[&pid as &dyn std::fmt::Display]),
-                None => text::tr("无进程记录"),
-            };
-            say!("运行状态 : {}（{}）", pick(status.running, "运行中", "未运行"), process);
-            say!(
-                "端口     : web {} / gateway {}",
-                fmt_opt(status.web_port),
-                fmt_opt(status.gateway_port)
-            );
-            say!("版本     : {}", status.version.as_deref().unwrap_or("-"));
-            if let Some(error) = &status.error {
-                say!("备注     : {}", error);
-            }
-            Ok(fields(json!({ "gateway": status, "found": true })))
-        }
-
-        Commands::GatewayAccounts => {
-            let Some(supervisor) = gateway_supervisor(&settings).await else {
-                return Err(msg!("未找到本机网关安装"));
-            };
-            let client = gateway_login(&settings, &supervisor).await?;
-            let accounts = client.accounts().await?;
-            if accounts.is_empty() {
-                say!("网关账号池为空。");
-                return Ok(fields(json!({ "accounts": [] })));
-            }
-            for account in &accounts {
-                let remaining = account.remaining.map(|r| fmt_num(Some(r.0))).unwrap_or_else(|| "-".into());
-                let last_error = account
-                    .last_error
-                    .as_ref()
-                    .map(|error| format!("  last_error={error}"))
-                    .unwrap_or_default();
-                say!(
-                    "[{}] {}  状态={}  剩余={}  平台={}{}",
-                    account.id,
-                    account.label.as_deref().unwrap_or("-"),
-                    account.status,
-                    remaining,
-                    account.platform_name.as_deref().unwrap_or("-"),
-                    last_error
-                );
-            }
-            Ok(fields(json!({ "accounts": accounts })))
-        }
-
-        Commands::GatewayImportLocal => {
-            let Some(supervisor) = gateway_supervisor(&settings).await else {
-                return Err(msg!("未找到本机网关安装"));
-            };
-            let client = gateway_login(&settings, &supervisor).await?;
-            let result = client.import_local().await?;
-            if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let imported = result.get("imported").and_then(|v| v.as_i64()).unwrap_or(0);
-                say!("已导入 {} 个账号到网关池", imported);
-                Ok(Report::Printed)
-            } else {
-                let reason = result
-                    .get("error")
-                    .or_else(|| result.get("reason"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| text::tr("未知原因"));
-                Err(msg!("导入失败：{}", reason))
-            }
-        }
-
-        Commands::GatewayAdopt { root } => {
-            let data_dir = match root {
-                Some(path) => {
-                    if path.join("zcode2api.db").exists() {
-                        path
-                    } else {
-                        path.join("data")
-                    }
-                }
-                None => {
-                    let supervisor = gateway_supervisor(&settings)
-                        .await
-                        .ok_or_else(|| msg!("未找到本机网关安装，请用 --root 指定"))?;
-                    supervisor.root_dir().join("data")
-                }
-            };
-            say!("网关数据目录：{}", display_path(&data_dir));
-            let report = zs_core::gatewayimport::import_from_gateway(&paths, &data_dir)?;
-            for item in &report.imported {
-                let note = if item.created { String::new() } else { text::tr(" · 已存在，仅更新") };
-                say!("  导入 [{}] {}（{}）{}", item.id, item.name, item.provider, note);
-            }
-            for skip in &report.skipped {
-                say!("  跳过 {}：{}", skip.label, skip.reason);
-            }
-            say!(
-                "完成：导入 {} 个，跳过 {} 个。",
-                report.imported.len(),
-                report.skipped.len()
             );
             Ok(Report::Printed)
         }

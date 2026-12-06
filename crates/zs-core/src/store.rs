@@ -55,6 +55,9 @@ pub struct Account {
     /// 旧快照没有该字段，读取时为 None，首次使用时惰性生成。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_device_mid: Option<String>,
+    /// 运行时计算的登录态健康摘要（不落盘，随 list_accounts_with_health 实时计算）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_health: Option<crate::session::SessionHealth>,
     /// credentials.json 原文（快照 payload；列表视图不输出）
     #[serde(skip_serializing_if = "String::is_empty")]
     pub credentials: String,
@@ -148,7 +151,9 @@ impl Store {
     fn write_account(&self, account: &Account) -> Result<()> {
         self.ensure_store()?;
         let file = self.account_file(&account.id)?;
-        atomic_write(&file, &serde_json::to_string_pretty(account)?)
+        let mut to_save = account.clone();
+        to_save.session_health = None;
+        atomic_write(&file, &serde_json::to_string_pretty(&to_save)?)
     }
 
     /// 整体写回一份快照。与 `import_account` 不同：不做「已存在则保留旧文件」的合并，
@@ -199,8 +204,14 @@ impl Store {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| existing.as_ref().map(|e| e.name.clone()))
-                // 登录态里的显示名（如 "L Bing"）比 label（多数是邮箱）更像账号名
-                .or_else(|| fp.name.clone().filter(|s| !s.trim().is_empty()))
+                // 登录态里的显示名（如 "L Bing"）比 label（多数是邮箱）更像账号名；
+                // 但部分账号上游会下发字面量 "None"/"null"，此时回退到邮箱或短 id
+                .or_else(|| {
+                    fp.name.clone().filter(|s| {
+                        let t = s.trim();
+                        !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("null")
+                    })
+                })
                 .unwrap_or(fp.label),
             email: fp.email,
             provider: fp.provider,
@@ -224,6 +235,7 @@ impl Store {
                 .as_ref()
                 .and_then(|e| e.virtual_device_mid.clone())
                 .or_else(|| self.live_device_mid_if_unused()),
+            session_health: None,
             credentials: credentials_text,
             config: config_text,
         };
@@ -409,8 +421,14 @@ impl Store {
                 continue;
             };
             let id = stem.to_string_lossy().to_string();
+            // accounts/ 目录下还放着 probe-state.json / claim-history.json 等状态文件，不能当账号快照读
+            if id == "probe-state" || id == "claim-history" {
+                continue;
+            }
             if let Some(account) = self.read_account(&id) {
-                accounts.push(account);
+                if !account.id.trim().is_empty() {
+                    accounts.push(account);
+                }
             }
         }
         accounts.sort_by(|a, b| {
@@ -437,6 +455,37 @@ impl Store {
                 })
                 .collect())
         }
+    }
+
+    /// 评估单个快照的登录态健康状态（本地解密 + JWT 过期判定，零网络请求）。
+    pub fn inspect_account_health(&self, account: &Account, now_ms: i64) -> crate::session::SessionHealth {
+        let Ok(creds) = serde_json::from_str::<Value>(&account.credentials) else {
+            return crate::session::SessionHealth {
+                status: "invalid".into(),
+                expires_at: None,
+                reason: Some("快照 credentials 不是有效 JSON".into()),
+            };
+        };
+        crate::session::inspect_session_health(
+            &self.decryptor,
+            &creds,
+            now_ms,
+            crate::session::SOON_EXPIRY_WINDOW_MS,
+        )
+    }
+
+    /// 列出所有快照并附带实时计算的 `session_health`（不含 credentials/config 原文）。
+    pub fn list_accounts_with_health(&self, now_ms: i64) -> Result<Vec<Account>> {
+        let accounts = self.list_accounts(true)?;
+        Ok(accounts
+            .into_iter()
+            .map(|mut a| {
+                a.session_health = Some(self.inspect_account_health(&a, now_ms));
+                a.credentials = String::new();
+                a.config = None;
+                a
+            })
+            .collect())
     }
 
     /// 按 id / 完整 user_id / id 前缀（唯一）/ 名称精确 / 名称包含（唯一）查找。

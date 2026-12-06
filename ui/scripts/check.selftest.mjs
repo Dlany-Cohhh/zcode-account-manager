@@ -31,7 +31,7 @@ const mutations = [
   // activity:new 只在 scheduler.rs 里发出：确认事件核对覆盖到了 commands.rs / main.rs 之外的模块
   ['其它模块发出的事件没人监听', 'ui/src/store.js', "on('activity:new', (e) => this.onActivityNew(e.payload))", '', '后端发出事件 activity:new，但前端没有监听'],
   ['监听了不存在的事件', 'ui/src/store.js', "on('quota:updated'", "on('quota:updatedX'", '前端监听了后端从不发出的 quota:updatedX'],
-  ['i18n key 不存在', 'ui/src/views/Gateway.vue', "t('toast.copied')", "t('toast.copiedX')", "t('toast.copiedX') 在 zh/en 表里不存在"],
+  ['i18n key 不存在', 'ui/src/views/Accounts.vue', "t('accounts.search')", "t('accounts.searchX')", "t('accounts.searchX') 在 zh/en 表里不存在"],
   ['zh 有 en 缺', 'ui/src/i18n.js', "'common.cancel': '取消',", "'common.cancel': '取消',\n  'only.zh': 'x',", 'zh 有、en 缺：only.zh'],
   ['模板引用未定义变量', 'ui/src/views/Dashboard.vue', "{{ t('stat.todayUsed') }}", '{{ statTodayUsed }}', '没有定义的「statTodayUsed」'],
   ['组件里写死中文', 'ui/src/views/About.vue', "{{ t('about.dataDir') }}", "{{ t('about.dataDir') }}你好", '界面文案写死了中文'],
@@ -97,7 +97,7 @@ try {
   // 命令没注册进 generate_handler!（main.rs 是 CRLF，按正则替换）
   const mainPath = join(copyShell, 'main.rs')
   const mainOriginal = readFileSync(mainPath, 'utf8')
-  const mainMutated = mainOriginal.replace(/commands::gateway_restart,\r?\n/, '')
+  const mainMutated = mainOriginal.replace(/commands::account_rename,\r?\n/, '')
   writeFileSync(mainPath, mainMutated)
   let result = runCheck()
   writeFileSync(mainPath, mainOriginal)

@@ -1,12 +1,14 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { Save, Chrome, Download, RotateCcw, Search } from 'lucide-vue-next'
+import { Save, Chrome, Download, RotateCcw, Search, ShieldCheck, AlertTriangle } from 'lucide-vue-next'
 import AccountCard from '../components/AccountCard.vue'
 import { useAppStore } from '../store'
 import { t } from '../i18n'
 const store = useAppStore()
 const query = ref('')
 const filtered = computed(() => store.accounts.filter((a) => !query.value || `${a.name}${a.email || ''}${a.userId}`.toLowerCase().includes(query.value.toLowerCase())))
+const expiredAccounts = computed(() => store.accounts.filter((a) => a.sessionHealth?.status === 'expired' || a.sessionHealth?.status === 'invalid'))
+const expiringAccounts = computed(() => store.accounts.filter((a) => a.sessionHealth?.status === 'expiring'))
 // 本机 ZCode 当前登录的身份：有新登录但还没存成快照时用来解释空态
 const detected = computed(() => (store.accounts.length ? null : store.overview?.fingerprint || null))
 
@@ -16,17 +18,8 @@ async function capture() {
 }
 /// 空态直接保存：用户点的就是这个按钮，不再二次确认
 const captureQuick = () => store.captureCurrent()
-async function loginAdd() {
-  const ok = await store.ask({ title: t('dialog.loginTitle'), body: t('dialog.loginBody'), confirmText: t('dialog.loginConfirm') })
-  if (!ok) return
-  // 登录走本机网关的 OAuth 流程：浏览器完成授权，回调由网关接，账号落进网关账号池后按既有链路导入
-  const r = await store.run('gateway_oauth_login', { provider: 'zai' }, t('act.browserLogin'))
-  if (!r) return
-  const list = r.imported || []
-  const fresh = list.filter((a) => a.created)
-  store.toast('ok', t('toast.loginDone'), fresh.length ? fresh.map((a) => a.name).join('、') : t('toast.loginNoNew'))
-  await Promise.allSettled([store.loadOverview(), store.loadGatewayDb()])
-}
+const loginAdd = () => store.loginBrowserAdd()
+const checkSessions = () => store.checkSessions()
 </script>
 
 <template>
@@ -37,12 +30,27 @@ async function loginAdd() {
         <input class="input" v-model="query" :placeholder="t('accounts.search')" style="width:210px;padding-left:30px" />
       </div>
       <span class="spacer"></span>
+      <button class="btn ghost" :disabled="store.busy.backup_pick_path || store.busy.backup_export" @click="store.exportBackup(null)"><Download :size="13" />{{ t('accounts.exportAll') }}</button>
+      <button class="btn ghost" :disabled="store.busy.account_rollback" @click="store.rollback()"><RotateCcw :size="13" />{{ t('accounts.rollback') }}</button>
+      <button class="btn" :disabled="store.busy.account_check_sessions || !store.accounts.length" @click="checkSessions"><ShieldCheck :size="13" />{{ t('accounts.checkSessions') }}</button>
       <button class="btn" :disabled="store.busy.account_capture" @click="capture"><Save :size="13" />{{ t('accounts.saveCurrent') }}</button>
-      <!-- 禁用状态必须跟实际调用的命令（gateway_oauth_login）走：授权最长等 5 分钟，期间不能再发起第二个流程 -->
-      <button class="btn primary" :disabled="store.busy.gateway_oauth_login" @click="loginAdd"><Chrome :size="13" />{{ t('accounts.loginAdd') }}</button>
-      <!-- 备份只导出不导入：全部账号在这里导出，单个账号在卡片上导出 -->
-      <button class="btn" :disabled="store.busy.backup_pick_path || store.busy.backup_export" @click="store.exportBackup(null)"><Download :size="13" />{{ t('accounts.exportAll') }}</button>
-      <button class="btn" :disabled="store.busy.account_rollback" @click="store.rollback()"><RotateCcw :size="13" />{{ t('accounts.rollback') }}</button>
+      <button class="btn primary" :disabled="store.busy.login_browser_add" @click="loginAdd"><Chrome :size="13" />{{ t('accounts.loginAdd') }}</button>
+    </div>
+
+    <div v-if="expiredAccounts.length" class="session-banner">
+      <AlertTriangle :size="15" class="danger-text" style="flex:none" />
+      <span style="flex:1;min-width:0">
+        {{ t('accounts.expiredBanner', { n: expiredAccounts.length, names: expiredAccounts.map((a) => a.name).join(' / ') }) }}
+      </span>
+      <button class="btn sm danger" :disabled="store.busy.login_browser_add" @click="loginAdd">
+        <Chrome :size="12" />{{ t('card.relogin') }}
+      </button>
+    </div>
+    <div v-else-if="expiringAccounts.length" class="session-banner warn">
+      <AlertTriangle :size="15" class="accent-text" style="flex:none" />
+      <span style="flex:1;min-width:0">
+        {{ t('accounts.expiringBanner', { n: expiringAccounts.length, names: expiringAccounts.map((a) => a.name).join(' / ') }) }}
+      </span>
     </div>
 
     <div v-if="filtered.length" class="grid g2">

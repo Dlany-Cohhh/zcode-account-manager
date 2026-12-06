@@ -4,8 +4,9 @@ import { applyLanguage, formatTime, t } from './i18n'
 
 /// 自动轮询定时器。模块级即可：定时器 id 不需要响应式，放进 state 反而会被 Vue 代理。
 let pollTimer = 0
-/// 「启动时自动拉起网关」每次启动只尝试一次
-let gatewayAutostartTried = false
+/// 本地登录态过期巡检定时器（零网络流量，每 10 分钟检查一次本地 JWT 过期时间）
+let sessionTimer = 0
+const SESSION_CHECK_INTERVAL_MS = 10 * 60_000
 /// 提醒去重记录（key → 上次提醒的时间戳），存 localStorage 以跨重启生效
 const NOTIFY_MARKS_KEY = 'zcode-switch.notify-marks'
 
@@ -47,12 +48,6 @@ export const useAppStore = defineStore('app', {
     settings: null,
     overview: null,
     accounts: [],
-    gateway: null,
-    gatewayAccounts: [],
-    /// 网关池/密钥查询失败的原因：失败不能再静默成「暂无账号」，那会让空列表看着像真空
-    gatewayAccountsError: null,
-    gatewayKeys: [],
-    gatewayKeysError: null,
     claim: null,
     claimCurrent: null,
     /// 后台探测 / 手动刷新发现的待领活动（全部账号）；仪表盘只展示当前账号以外的
@@ -61,11 +56,10 @@ export const useAppStore = defineStore('app', {
     version: null,
     /// 人机验证浮层：null 表示未开启；`{ planId, planName, accountName }` 表示等待用户验证
     captcha: null,
-    gatewayUsage: null,
-    gatewayDb: null,
-    /// 最近一次「当前登录态已导入网关」的记录（账号卡片据此标「网关已同步」；重启后为 null = 未验证）
-    gatewaySync: null,
-    models: [],
+    /// 一键领取全部账号的串行队列（逐一触发官方验证浮层，不并发叠弹窗）
+    claimQueue: [],
+    claimQueueTotal: 0,
+    claimQueueDone: 0,
     usage: null,
     busy: {},
     toasts: [],
@@ -115,10 +109,9 @@ export const useAppStore = defineStore('app', {
     async loadAll() {
       await Promise.allSettled([
         this.loadInfo(), this.loadSettings(), this.loadOverview(),
-        this.loadGateway(), this.loadUsage(), this.loadClaim(), this.loadClaimCurrent(), this.loadGatewayDb(),
+        this.loadUsage(), this.loadClaim(), this.loadClaimCurrent(),
         this.loadActivities(), this.loadVersion(false),
       ])
-      await this.maybeAutostartGateway()
       await this.refreshIfStale()
     },
     /// 开了自动轮询、但缓存的额度已经比「轮询间隔」还旧：启动时补刷一次。
@@ -180,9 +173,55 @@ export const useAppStore = defineStore('app', {
         planName: result.plan || plan.name || '',
         accountName: result.account || '',
       }
+      return true
     },
-    /// 关闭验证浮层（用户取消或后端已完成）
-    closeCaptcha() { this.captcha = null },
+    /// 扫描全部已存账号的可领活动，并按顺序逐个发起领取（每笔仍走官方人机验证浮层）。
+    async claimAllAccounts() {
+      const result = await this.run('claim_refresh_all', { force: true }, t('act.claimAll'))
+      if (!result) return
+      await Promise.allSettled([this.loadClaim(), this.loadActivities()])
+      const items = Array.isArray(result.items) ? result.items : []
+      if (!items.length) {
+        this.toast('info', t('claim.allEmptyTitle'), t('claim.allEmptyBody', { n: result.scanned ?? 0 }))
+        return
+      }
+      this.claimQueue = items.slice()
+      this.claimQueueTotal = items.length
+      this.claimQueueDone = 0
+      this.toast('info', t('claim.queueStartTitle'), t('claim.queueStartBody', { n: items.length }))
+      await this.nextQueuedClaim()
+    },
+    async nextQueuedClaim() {
+      while (this.claimQueue.length) {
+        const next = this.claimQueue.shift()
+        const started = await this.startClaim(next.plan, { id: next.accountId, name: next.accountName })
+        if (started) return
+        this.claimQueueDone += 1
+      }
+      if (this.claimQueueTotal > 0) {
+        const total = this.claimQueueTotal
+        this.claimQueueTotal = 0
+        this.claimQueueDone = 0
+        this.toast('ok', t('claim.queueDoneTitle'), t('claim.queueDoneBody', { n: total }))
+      }
+    },
+    /// 快捷开关全账号自动领取（开启时同步打开后台探测，避免只开一个开关不生效）
+    async toggleAutoClaim() {
+      const next = !this.settings?.autoClaim
+      const patch = next ? { activityProbe: true, autoClaim: true } : { autoClaim: false }
+      if (await this.saveSettings(patch)) {
+        this.toast('ok', next ? t('claim.autoOn') : t('claim.autoOff'), next ? t('claim.autoOnBody') : '')
+      }
+    },
+    /// 关闭验证浮层（用户手动取消时同时清空批量队列，不再继续弹窗）
+    closeCaptcha() {
+      this.captcha = null
+      if (this.claimQueue.length || this.claimQueueTotal) {
+        this.claimQueue = []
+        this.claimQueueTotal = 0
+        this.claimQueueDone = 0
+      }
+    },
     /// 领取结果（成功落历史、失败带语义码）；两种结果都要刷新额度与活动列表
     onClaimResult(payload) {
       if (!payload) return
@@ -200,6 +239,17 @@ export const useAppStore = defineStore('app', {
       this.loadClaimCurrent()
       this.loadActivities()
       this.refreshQuota()
+      if (this.claimQueueTotal > 0) {
+        this.claimQueueDone += 1
+        if (this.claimQueue.length) {
+          setTimeout(() => this.nextQueuedClaim(), 600)
+        } else {
+          const total = this.claimQueueTotal
+          this.claimQueueTotal = 0
+          this.claimQueueDone = 0
+          this.toast('ok', t('claim.queueDoneTitle'), t('claim.queueDoneBody', { n: total }))
+        }
+      }
     },
     /// 后台探测发现本会话没提醒过的活动：应用内留一条可点的提示（托盘同时在闪红点）
     onActivityNew(payload) {
@@ -239,6 +289,63 @@ export const useAppStore = defineStore('app', {
       this.accounts = this.overview?.accounts || []
       // 快照库为空、但本机 ZCode 已登录：自动把当前登录态存成第一个账号
       if (!this.accounts.length && this.overview?.fingerprint) await this.adoptCurrent()
+      this.notifySessionExpiry()
+    },
+    /// 检查已存账号的登录态：发现已过期、异常或即将过期时按通知冷却弹出提醒。
+    notifySessionExpiry() {
+      const settings = this.settings
+      if (!settings?.notificationsEnabled || !this.accounts.length) return
+      const cooldown = Math.max(1, Number(settings.notifyCooldownMinutes) || 60) * 60_000
+      const expired = []
+      const expiring = []
+      for (const account of this.accounts) {
+        const status = account.sessionHealth?.status
+        if (status === 'expired' || status === 'invalid') {
+          if (passCooldown(`session:bad:${account.id}`, cooldown)) expired.push(account.name)
+        } else if (status === 'expiring') {
+          if (passCooldown(`session:soon:${account.id}`, cooldown)) expiring.push(account.name)
+        }
+      }
+      const goAccounts = [{ label: t('toast.sessionGoAccounts'), action: () => { window.location.hash = '#/accounts' } }]
+      if (expired.length) {
+        this.toast('bad', t('toast.sessionExpiredTitle'), t('toast.sessionExpiredBody', { names: expired.join(' / ') }), goAccounts)
+      }
+      if (expiring.length) {
+        this.toast('info', t('toast.sessionExpiringTitle'), t('toast.sessionExpiringBody', { names: expiring.join(' / ') }), goAccounts)
+      }
+    },
+    /// 手动立即检测全部已存账号的登录态（本地只读解密 + JWT 过期校验，零网络请求）。
+    async checkSessions() {
+      const result = await this.run('account_check_sessions', {}, t('act.checkSessions'))
+      if (!result) return null
+      await this.loadOverview()
+      const items = result.accounts || []
+      const badNames = items
+        .filter((a) => a.sessionHealth?.status === 'expired' || a.sessionHealth?.status === 'invalid')
+        .map((a) => a.name)
+      const soonNames = items
+        .filter((a) => a.sessionHealth?.status === 'expiring')
+        .map((a) => a.name)
+      if (badNames.length) {
+        this.toast('bad', t('toast.sessionCheckBadTitle', { n: badNames.length }), t('toast.sessionCheckBadBody', { names: badNames.join(' / ') }))
+      } else if (soonNames.length) {
+        this.toast('info', t('toast.sessionCheckSoonTitle', { n: soonNames.length }), t('toast.sessionCheckSoonBody', { names: soonNames.join(' / ') }))
+      } else {
+        this.toast('ok', t('toast.sessionCheckOkTitle'), t('toast.sessionCheckOkBody', { n: result.checked ?? this.accounts.length }))
+      }
+      return result
+    },
+    /// 扫码/浏览器登录添加或刷新账号：共用入口，供账号页按钮与过期卡片「重新登录」使用。
+    async loginBrowserAdd() {
+      const ok = await this.ask({ title: t('dialog.loginTitle'), body: t('dialog.loginBody'), confirmText: t('dialog.loginConfirm') })
+      if (!ok) return null
+      const r = await this.run('login_browser_add', {}, t('act.browserLogin'))
+      if (!r) return null
+      const name = r.account?.name || r.account?.email || ''
+      this.toast('ok', t('toast.loginDone'), name || t('toast.loginNoNew'))
+      await this.loadOverview()
+      if (r.account?.id) this.refreshAccount(r.account.id)
+      return r
     },
     /// 首次使用自动采纳当前登录账号（受设置 autoCaptureLoginState 控制，失败静默）
     async adoptCurrent() {
@@ -258,37 +365,18 @@ export const useAppStore = defineStore('app', {
       call('quota_refresh', { ids: [id] }).catch((e) => this.toast('bad', t('common.opFailed'), String(e?.message || e)))
     },
     async loadUsage() { this.usage = await call('usage_daily', { days: 30 }) },
-    async loadGateway() {
-      const status = await this.run('gateway_status', {}, t('act.gatewayStatus'))
-      this.gateway = status
-      if (status?.running) {
-        await Promise.allSettled([this.loadGatewayAccounts(), this.loadGatewayKeys(), this.loadGatewayUsage()])
-      }
-    },
-    async loadGatewayAccounts() {
-      // 裸 call + allSettled 会把失败吞掉，界面显示成「暂无账号」——查询失败必须露出原因
-      try { this.gatewayAccounts = (await call('gateway_accounts')) || []; this.gatewayAccountsError = null }
-      catch (e) { this.gatewayAccounts = []; this.gatewayAccountsError = String(e?.message || e) }
-    },
-    async loadGatewayKeys() {
-      try { this.gatewayKeys = (await call('gateway_keys')) || []; this.gatewayKeysError = null }
-      catch (e) { this.gatewayKeys = []; this.gatewayKeysError = String(e?.message || e) }
-    },
-    async loadGatewayUsage() { this.gatewayUsage = await call('gateway_usage', { hours: 24 }) },
-    /// 只读读网关 SQLite：网关没在运行也能看账号池/余额/领卡历史。
-    /// 失败静默降级成 available:false + 原因，不弹 toast（这是展示性信息）。
-    async loadGatewayDb() {
-      try {
-        this.gatewayDb = await call('gateway_db_snapshot')
-      } catch (e) {
-        this.gatewayDb = { available: false, reason: String(e?.message || e) }
-      }
-    },
     /// 按设置重排自动轮询：关掉就停；开着就每「轮询间隔」分钟在后台刷新一次。
     /// 后台刷新不弹「已调度」提示，结果同样走 quota:updated / quota:error 事件。
     armPolling() {
       clearInterval(pollTimer)
       pollTimer = 0
+      clearInterval(sessionTimer)
+      sessionTimer = 0
+      if (inTauri) {
+        sessionTimer = setInterval(() => {
+          this.loadOverview().catch(() => {})
+        }, SESSION_CHECK_INTERVAL_MS)
+      }
       if (!inTauri || !this.settings?.autoPoll) return
       const minutes = Math.max(1, Number(this.settings.pollIntervalMinutes) || 5)
       pollTimer = setInterval(() => {
@@ -358,34 +446,6 @@ export const useAppStore = defineStore('app', {
         : payload?.code === 'launchZcodeFailed' ? t('toast.launchZcodeFailed') : t('toast.appError')
       this.toast('bad', title, payload?.message || '')
     },
-    /// 把网关库里的账号转成**可切换**快照（解密 enc:v1 → ZCode 主密钥重加密）
-    async importGatewayAccounts() {
-      const ok = await this.ask({
-        title: t('dialog.gwImportTitle'),
-        body: t('dialog.gwImportBody'),
-        confirmText: t('dialog.gwImportConfirm'),
-      })
-      if (!ok) return
-      this.busy.gateway_import_accounts = true
-      try {
-        const r = await call('gateway_import_accounts')
-        const n = r?.imported?.length || 0
-        const skipped = r?.skipped?.length || 0
-        this.toast('ok', t('toast.gwImported', { n }), skipped ? t('toast.gwSkipped', { n: skipped }) : '')
-        await this.loadOverview()
-        // 新导入的快照没有额度，后台补一次（结果走 quota:updated 事件）
-        if (n) call('quota_refresh', {}).catch((e) => this.toast('bad', t('common.opFailed'), String(e?.message || e)))
-      } catch (e) {
-        this.toast('bad', t('toast.gwImportFailed'), String(e?.message || e))
-      } finally {
-        this.busy.gateway_import_accounts = false
-      }
-    },
-    /// 后端「当前登录态已导入网关」：记下账号与时间，账号卡片据此显示同步状态
-    onGatewaySynced(payload) {
-      this.gatewaySync = { accountId: payload?.accountId ?? null, at: Date.now() }
-      this.toast('ok', t('toast.gwSynced'), '')
-    },
     subscribeEvents() {
       if (this.listenersReady) return
       this.listenersReady = true
@@ -393,11 +453,6 @@ export const useAppStore = defineStore('app', {
       on('quota:error', (e) => this.onQuotaError(e.payload))
       on('app:error', (e) => this.onAppError(e.payload))
       on('account:switched', () => this.loadOverview())
-      on('gateway:status', () => { this.loadGateway(); this.loadGatewayDb() })
-      on('gateway:accounts-changed', () => this.loadGatewayAccounts())
-      // 切换/回滚后的后台同步结果：账号卡片标「网关已同步」+ toast 可感知
-      on('gateway:synced', (e) => this.onGatewaySynced(e.payload))
-      on('gateway:sync-failed', (e) => this.toast('bad', t('toast.gwSyncFailed'), e.payload?.message || ''))
       on('login:progress', (e) => this.toast('info', t('toast.loginProgress'), e.payload?.message || JSON.stringify(e.payload)))
       // 人机验证窗口提交后，后端把结构化结果广播给主窗口
       on('claim://result', (e) => this.onClaimResult(e.payload))
@@ -465,30 +520,6 @@ export const useAppStore = defineStore('app', {
       this.armPolling()
       this.toast('ok', t('toast.settingsSaved'), '')
       return true
-    },
-    /// 「启动时自动拉起网关」：只在应用启动后执行一次；成功不打扰，失败才提示。
-    async maybeAutostartGateway() {
-      if (gatewayAutostartTried || !inTauri) return
-      gatewayAutostartTried = true
-      if (!this.settings?.gateway?.autoStart || this.gateway?.running) return
-      const status = await this.run('gateway_start', {}, t('act.gwAutoStart'))
-      if (!status) return
-      this.gateway = status
-      await Promise.allSettled([
-        this.loadGatewayAccounts(), this.loadGatewayKeys(), this.loadGatewayUsage(), this.loadGatewayDb(),
-      ])
-    },
-    async gatewayAction(action) {
-      const result = await this.run(action, {}, t('act.gwAction'))
-      if (result !== null) {
-        const title = {
-          gateway_start: t('toast.gwStarted'),
-          gateway_restart: t('toast.gwRestarted'),
-          gateway_stop: t('toast.gwStopped'),
-        }[action] || t('toast.done')
-        this.toast('ok', title, '')
-        await this.loadGateway()
-      }
     },
   },
 })

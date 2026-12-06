@@ -106,6 +106,17 @@ pub struct HotSwitchOutcome {
     pub repaired: Vec<String>,
 }
 
+/// 本机 `credentials.json` 的实时状态（区分「被 ZCode 真正清空」与「正在写入时的瞬态不可读」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveSessionState {
+    /// 正常识别出当前登录账号的 `short_id`
+    Active(String),
+    /// 文件是完整 JSON 对象，但已明确缺少会话键（`oauth:active_provider` 与 `zcodejwttoken` 均不存在）
+    Cleared,
+    /// 文件被占用、为空或处于半写截断状态（绝不能误判成「ZCode 清空了凭据」）
+    Transient,
+}
+
 /// 护栏：测试/agent 会话环境禁用切换。
 pub fn check_switch_allowed() -> Result<()> {
     if std::env::var("ZCODE_SWITCH_DISABLE_SWITCH").ok().as_deref() == Some("1") {
@@ -161,8 +172,15 @@ impl Switcher {
     }
 
     /// 备份当前登录态到 .last/（切换前调用）。
+    /// 若当前登录态已被清空（无身份），而 `.last/` 里已有有效登录态，则保留旧备份不被空会话覆盖。
     pub fn backup_current(&self) -> Result<()> {
         let state = self.read_current_state()?;
+        if self.identity_of(&state.credentials).is_none()
+            && self.read_last_backup_fingerprint(&self.decryptor).is_some()
+        {
+            tracing::warn!("当前登录态为空，保留 .last/ 中已有的有效回滚备份");
+            return Ok(());
+        }
         std::fs::create_dir_all(self.paths.last_backup_dir())?;
         atomic_write(&self.paths.last_backup_dir().join("credentials.json"), &state.credentials)?;
         match &state.config {
@@ -197,10 +215,33 @@ impl Switcher {
     }
 
     /// 当前登录态的账号标识（short_id）；凭据缺失或被清空时返回 None。
-    /// 用于「重启后回头确认 ZCode 认不认这份登录态」。
     pub fn live_short_id(&self) -> Option<String> {
         let live = read_text_file(&self.paths.credentials_file)?;
         self.identity_of(&live).map(|fp| fp.short_id)
+    }
+
+    /// 结构化检查本机 `credentials.json` 状态，供切换后盯梢循环区分「瞬态写入」与「会话被清空」。
+    pub fn inspect_live_session(&self) -> LiveSessionState {
+        let Ok(raw) = std::fs::read_to_string(&self.paths.credentials_file) else {
+            return LiveSessionState::Transient;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return LiveSessionState::Transient;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+            return LiveSessionState::Transient;
+        };
+        if let Some(fp) = extract_from(&self.decryptor, &Value::Object(obj.clone()), None) {
+            return LiveSessionState::Active(fp.short_id);
+        }
+        let has_provider = obj.get("oauth:active_provider").and_then(Value::as_str).is_some();
+        let has_jwt = obj.get("zcodejwttoken").and_then(Value::as_str).is_some();
+        if !has_provider && !has_jwt {
+            LiveSessionState::Cleared
+        } else {
+            LiveSessionState::Transient
+        }
     }
 
     /// 写入 ZCode 之前的验收预处理（规则见 `session` 模块）：修掉已知的旧写法、换新的会话代号，
@@ -210,6 +251,10 @@ impl Switcher {
             .map_err(|e| ZsError::msg(format!("目标账号快照不完整（credentials 不是有效 JSON）：{e}")))?;
         let (prepared, repaired) = prepare_for_zcode(&self.decryptor, &credentials, crate::store::now_ms())?;
         let mut prepared = prepared;
+        // 清理与账号绑定的派生缓存键（account-provider:account:*），避免残留旧账号身份导致 ZCode 刷新失败
+        if let Some(map) = prepared.as_object_mut() {
+            map.retain(|k, _| !k.starts_with("account-provider:account:"));
+        }
         self.preserve_relay_pass_hash(&mut prepared);
         let state = SnapshotState {
             credentials: serde_json::to_string_pretty(&prepared)?,

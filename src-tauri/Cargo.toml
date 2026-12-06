@@ -3,7 +3,11 @@ name = "zcode-switch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "zcode-switch：ZCode 多账号热切换与额度驾驶舱（Tauri 外壳）"
+description = "ZDeck：ZCode 多账号热切换与额度驾驶舱（Tauri 外壳）"
+
+[[bin]]
+name = "ZDeck"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -21,5 +25,5 @@ rand.workspace = true
 tauri-plugin-dialog = "2"
 
 [target.'cfg(windows)'.dependencies]
-# 托盘菜单要按系统语言出中文/英文，需要 GetUserDefaultUILanguage
-windows-sys = { version = "0.59", features = ["Win32_Globalization"] }
+# 托盘菜单要按系统语言出中文/英文，窗口透明度调用 SetLayeredWindowAttributes
+windows-sys = { version = "0.59", features = ["Win32_Globalization", "Win32_UI_WindowsAndMessaging"] }
